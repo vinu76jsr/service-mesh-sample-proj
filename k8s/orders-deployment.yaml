@@ -1,0 +1,98 @@
+# =============================================================================
+# ORDERS SERVICE - Order Processing Microservice
+# =============================================================================
+# This service demonstrates:
+# - Service-to-service communication (calls products and inventory services)
+# - Distributed transaction pattern (check stock -> validate product -> create order)
+# - How Istio traces requests across multiple services
+#
+# The orders service makes downstream calls to:
+# 1. products-service - to validate product exists and get price
+# 2. inventory-service - to check stock availability
+#
+# This creates a request chain that you can observe in Jaeger:
+# frontend -> orders -> products
+#                   -> inventory
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# SERVICE: Internal cluster endpoint for orders
+# -----------------------------------------------------------------------------
+# Called by: frontend-service (to create/list orders)
+# URL: http://orders-service:8003
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders-service
+  labels:
+    app: orders
+    service: orders
+spec:
+  ports:
+  - port: 8003
+    name: http
+  selector:
+    app: orders
+---
+# -----------------------------------------------------------------------------
+# DEPLOYMENT: Orders service pods
+# -----------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-v1
+  labels:
+    app: orders
+    version: v1
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: orders
+      version: v1
+  template:
+    metadata:
+      labels:
+        app: orders
+        version: v1
+    spec:
+      containers:
+      - name: orders
+        image: orders-service:v1
+        imagePullPolicy: Never
+        ports:
+        - containerPort: 8003
+        env:
+        - name: PORT
+          value: "8003"
+        - name: SERVICE_VERSION
+          value: "v1"
+        # Downstream service URLs - uses Kubernetes DNS for service discovery
+        # When Istio sidecar intercepts these calls, it:
+        # 1. Encrypts traffic with mTLS
+        # 2. Adds tracing headers (so Jaeger can correlate requests)
+        # 3. Collects metrics (visible in Grafana/Prometheus)
+        # 4. Applies any configured policies (retries, timeouts, etc.)
+        - name: PRODUCTS_SERVICE_URL
+          value: "http://products-service:8001"
+        - name: INVENTORY_SERVICE_URL
+          value: "http://inventory-service:8002"
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "100m"
+          limits:
+            memory: "128Mi"
+            cpu: "200m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8003
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8003
+          initialDelaySeconds: 5
+          periodSeconds: 5

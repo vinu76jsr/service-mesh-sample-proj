@@ -1,0 +1,329 @@
+# =============================================================================
+# ISTIO TRAFFIC MANAGEMENT EXAMPLES
+# =============================================================================
+# This file contains examples of Istio's traffic management features.
+#
+# HOW TO USE THIS FILE:
+# - Don't apply the entire file at once (configs may conflict)
+# - Copy individual sections and apply them to test specific features
+# - Use: kubectl apply -f - <<EOF ... EOF (paste the section)
+# - Remove with: kubectl delete virtualservice/destinationrule <name>
+#
+# KEY ISTIO RESOURCES:
+# - VirtualService: HOW to route traffic (rules, matching, weights)
+# - DestinationRule: WHERE traffic goes + policies (subsets, circuit breakers)
+# - Gateway: Entry point for external traffic (already in frontend-deployment.yaml)
+# - PeerAuthentication: mTLS settings
+# - AuthorizationPolicy: Access control between services
+# =============================================================================
+
+
+# =============================================================================
+# 1. CANARY DEPLOYMENT - Gradual rollout with traffic splitting
+# =============================================================================
+# Use case: You want to test a new version (v2) with a small percentage of
+# users before full rollout. This reduces risk of bugs affecting all users.
+#
+# How it works:
+# 1. DestinationRule defines "subsets" (v1 and v2) based on pod labels
+# 2. VirtualService routes 90% traffic to v1, 10% to v2
+# 3. Beta testers (with header) always get v2
+#
+# Prerequisites: Deploy products-v2 with label "version: v2"
+# =============================================================================
+---
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: products
+spec:
+  host: products-service        # The Kubernetes service name
+  subsets:                      # Define named groups of pods
+  - name: v1                    # Subset name (referenced by VirtualService)
+    labels:
+      version: v1               # Pods with this label belong to v1 subset
+  - name: v2
+    labels:
+      version: v2
+---
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: products
+spec:
+  hosts:
+  - products-service            # Apply to requests for this service
+  http:
+  # Rule 1: Beta testers always get v2 (header-based routing)
+  - match:
+    - headers:
+        user-type:
+          exact: beta-tester    # If header "user-type: beta-tester" is present
+    route:
+    - destination:
+        host: products-service
+        subset: v2              # Route to v2 pods
+  # Rule 2: Everyone else gets traffic split (90/10)
+  - route:
+    - destination:
+        host: products-service
+        subset: v1
+      weight: 90                # 90% of traffic
+    - destination:
+        host: products-service
+        subset: v2
+      weight: 10                # 10% of traffic
+
+# Test canary:
+# curl -H "user-type: beta-tester" http://$GATEWAY_URL/api/products  # Always v2
+# curl http://$GATEWAY_URL/api/products  # 90% v1, 10% v2
+
+
+# =============================================================================
+# 2. CIRCUIT BREAKER - Prevent cascade failures
+# =============================================================================
+# Use case: If inventory-service starts failing or slowing down, stop sending
+# traffic to it temporarily. This prevents the failure from cascading to
+# upstream services (orders, frontend).
+#
+# How it works:
+# - connectionPool: Limits concurrent connections/requests (prevents overload)
+# - outlierDetection: Ejects unhealthy instances from load balancing pool
+#
+# When circuit "trips":
+# - Requests fail fast with 503 instead of timing out
+# - Unhealthy pods are removed from rotation
+# - After baseEjectionTime, pod is allowed back (if healthy)
+# =============================================================================
+---
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: inventory-circuit-breaker
+spec:
+  host: inventory-service
+  trafficPolicy:
+    # Connection pool settings - prevent overloading the service
+    connectionPool:
+      tcp:
+        maxConnections: 10          # Max TCP connections per pod
+      http:
+        http1MaxPendingRequests: 5  # Max queued requests waiting for connection
+        http2MaxRequests: 10        # Max concurrent HTTP/2 requests
+        maxRequestsPerConnection: 2 # Close connection after N requests
+    # Outlier detection - eject failing pods from load balancing
+    outlierDetection:
+      consecutiveErrors: 3          # Eject after 3 consecutive 5xx errors
+      interval: 30s                 # How often to analyze pods
+      baseEjectionTime: 30s         # Minimum ejection duration
+      maxEjectionPercent: 50        # Don't eject more than 50% of pods
+      minHealthPercent: 40          # Keep circuit breaker active if <40% healthy
+
+# Test circuit breaker:
+# 1. Generate many concurrent requests to trigger limits
+# 2. Check Kiali for "circuit breaker" badges on service
+# 3. Look for 503 errors in responses
+
+
+# =============================================================================
+# 3. RETRY POLICY - Automatic retries for transient failures
+# =============================================================================
+# Use case: Products service occasionally returns 503 errors (transient).
+# Instead of failing immediately, retry the request automatically.
+#
+# How it works:
+# - Istio sidecar intercepts failed responses
+# - If error matches retryOn conditions, request is retried
+# - User sees success (if retry succeeds) without knowing a retry happened
+#
+# IMPORTANT: Only retry idempotent operations (GET, not POST that creates data)
+# =============================================================================
+---
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: products-retry
+spec:
+  hosts:
+  - products-service
+  http:
+  - route:
+    - destination:
+        host: products-service
+    retries:
+      attempts: 3                   # Retry up to 3 times (4 total attempts)
+      perTryTimeout: 2s             # Timeout for each attempt
+      retryOn: 5xx,reset,connect-failure,refused-stream
+      # retryOn options:
+      # - 5xx: Retry on 500-599 status codes
+      # - reset: Retry if connection was reset
+      # - connect-failure: Retry if connection failed
+      # - refused-stream: Retry if HTTP/2 stream was refused
+
+# Observe retries in Jaeger: Look for multiple spans for same request
+
+
+# =============================================================================
+# 4. REQUEST TIMEOUT - Fail fast on slow services
+# =============================================================================
+# Use case: Inventory service has random delays. Don't wait forever.
+# Set a timeout so users get fast errors instead of hanging.
+#
+# How it works:
+# - If response takes longer than timeout, Istio returns 504 Gateway Timeout
+# - Upstream services can then handle the error gracefully
+#
+# Combine with retries for best results (retry on timeout)
+# =============================================================================
+---
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: inventory-timeout
+spec:
+  hosts:
+  - inventory-service
+  http:
+  - route:
+    - destination:
+        host: inventory-service
+    timeout: 3s                     # Request must complete within 3 seconds
+
+# Test timeout:
+# The inventory service has built-in random delays (0-500ms)
+# For testing, use fault injection to add longer delays
+
+
+# =============================================================================
+# 5. FAULT INJECTION - Test resilience without changing code
+# =============================================================================
+# Use case: Test how your system handles failures WITHOUT actually breaking
+# services. Inject delays and errors to simulate real-world failure modes.
+#
+# Types of faults:
+# - delay: Add latency to simulate slow services or network issues
+# - abort: Return error codes to simulate service failures
+#
+# This is powerful for chaos engineering and resilience testing!
+# =============================================================================
+---
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: products-fault-injection
+spec:
+  hosts:
+  - products-service
+  http:
+  - fault:
+      delay:
+        percentage:
+          value: 10.0               # 10% of requests
+        fixedDelay: 5s              # Get 5 second delay
+      abort:
+        percentage:
+          value: 5.0                # 5% of requests
+        httpStatus: 500             # Get HTTP 500 error
+    route:
+    - destination:
+        host: products-service
+
+# Test fault injection:
+# for i in {1..20}; do time curl -s http://$GATEWAY_URL/api/products; done
+# Some requests will be slow (5s), some will return 500 errors
+
+# IMPORTANT: Remove this after testing!
+# kubectl delete virtualservice products-fault-injection
+
+
+# =============================================================================
+# 6. CONNECTION POOL / RATE LIMITING - Prevent service overload
+# =============================================================================
+# Use case: Limit how many requests hit your service to prevent overload
+# during traffic spikes.
+#
+# This is a simple form of rate limiting using connection pool settings.
+# For advanced rate limiting, use Istio's EnvoyFilter or external rate limiter.
+# =============================================================================
+---
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: products-rate-limit
+spec:
+  host: products-service
+  trafficPolicy:
+    connectionPool:
+      http:
+        maxRequestsPerConnection: 10  # Close connection after 10 requests
+        # This prevents connection reuse abuse and provides basic rate limiting
+
+
+# =============================================================================
+# 7. mTLS POLICY - Encrypt all service-to-service traffic
+# =============================================================================
+# Use case: Ensure all traffic between services is encrypted, even if the
+# application doesn't implement TLS itself.
+#
+# Modes:
+# - PERMISSIVE: Accept both plaintext and mTLS (good for migration)
+# - STRICT: Only accept mTLS (production recommendation)
+# - DISABLE: No mTLS
+#
+# With STRICT mode:
+# - Services without Istio sidecar can't communicate with mesh services
+# - All traffic is encrypted with mutual authentication
+# - Certificates are automatically rotated
+# =============================================================================
+---
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: default                # Applies to all services in this namespace
+spec:
+  mtls:
+    mode: STRICT                    # Require mTLS for all traffic
+
+# Verify mTLS:
+# istioctl proxy-config secret <pod-name> | grep ROOTCA
+# Look for "TLS" in Kiali's traffic animation
+
+
+# =============================================================================
+# 8. AUTHORIZATION POLICY - Service-to-service access control
+# =============================================================================
+# Use case: Only allow specific services to call products-service.
+# Prevents unauthorized services from accessing sensitive APIs.
+#
+# How it works:
+# - selector: Which pods this policy applies to
+# - action: ALLOW or DENY
+# - rules: Conditions that must be met
+# - principals: Service identities (based on mTLS certificates)
+#
+# Principal format: cluster.local/ns/<namespace>/sa/<service-account>
+# =============================================================================
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: orders-to-products
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: products               # Apply to products pods
+  action: ALLOW
+  rules:
+  - from:
+    - source:
+        # Only allow requests from services using the "orders" service account
+        # This means only orders-service can call products-service
+        principals: ["cluster.local/ns/default/sa/orders"]
+
+# Note: This example is restrictive. You may want to also allow:
+# - frontend service account
+# - Istio ingress gateway
+# Test with: kubectl exec <other-pod> -- curl products-service:8001
+# Should fail with 403 if not in allowed principals

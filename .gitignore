@@ -1,0 +1,27 @@
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Binaries and downloaded tools
+istio-*/
+minikube-*
+*.tar.gz
+
+# Kubernetes cached images
+preloaded-images-*
+
+# Logs
+*.log
+logs.txt
+
+# Python
+__pycache__/
+*.pyc
+.env
+venv/
+
+# OS
+.DS_Store
+Thumbs.db

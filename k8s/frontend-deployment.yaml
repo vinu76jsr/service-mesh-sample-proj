@@ -1,0 +1,154 @@
+# =============================================================================
+# FRONTEND SERVICE - Kubernetes Deployment with Istio Gateway
+# =============================================================================
+# This file demonstrates:
+# 1. Kubernetes Service - enables service discovery within the cluster
+# 2. Kubernetes Deployment - manages pod replicas and rolling updates
+# 3. Istio Gateway - entry point for external traffic into the mesh
+# 4. Istio VirtualService - routes traffic from Gateway to services
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# SERVICE: Creates a stable network endpoint for the frontend pods
+# -----------------------------------------------------------------------------
+# Services provide:
+# - DNS name (frontend-service) for other pods to discover this service
+# - Load balancing across all matching pods
+# - Stable IP even as pods are created/destroyed
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend-service
+  labels:
+    app: frontend       # Used for grouping and selection
+    service: frontend   # Istio uses this for telemetry
+spec:
+  ports:
+  - port: 8000          # Port exposed by the service
+    name: http          # IMPORTANT: Istio uses port names to detect protocol
+                        # Must be: http, http2, grpc, mongo, redis, tcp, or https
+  selector:
+    app: frontend       # Route traffic to pods with this label
+---
+# -----------------------------------------------------------------------------
+# DEPLOYMENT: Manages the frontend application pods
+# -----------------------------------------------------------------------------
+# Deployments provide:
+# - Declarative updates (rolling updates, rollbacks)
+# - Replica management (ensures N pods are always running)
+# - Self-healing (restarts failed pods)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend-v1
+  labels:
+    app: frontend
+    version: v1         # Version label enables Istio traffic splitting
+spec:
+  replicas: 2           # Run 2 instances for high availability
+  selector:
+    matchLabels:
+      app: frontend
+      version: v1
+  template:
+    metadata:
+      labels:
+        app: frontend
+        version: v1     # Must match - Istio uses this for canary deployments
+    spec:
+      containers:
+      - name: frontend
+        image: frontend-service:v1
+        imagePullPolicy: Never    # Use local images (minikube)
+        ports:
+        - containerPort: 8000     # Port the app listens on
+        env:
+        - name: PORT
+          value: "8000"
+        - name: SERVICE_VERSION
+          value: "v1"
+        # Service discovery: Use Kubernetes DNS to find other services
+        # Format: <service-name>.<namespace>.svc.cluster.local:<port>
+        # Short form: <service-name>:<port> (within same namespace)
+        - name: PRODUCTS_SERVICE_URL
+          value: "http://products-service:8001"
+        - name: INVENTORY_SERVICE_URL
+          value: "http://inventory-service:8002"
+        - name: ORDERS_SERVICE_URL
+          value: "http://orders-service:8003"
+        # Resource management: Prevent pods from consuming too many resources
+        resources:
+          requests:             # Minimum guaranteed resources
+            memory: "64Mi"
+            cpu: "100m"         # 100 millicores = 0.1 CPU
+          limits:               # Maximum allowed resources
+            memory: "128Mi"
+            cpu: "200m"
+        # Health checks: Kubernetes uses these to manage pod lifecycle
+        livenessProbe:          # Is the pod alive? If fails, pod is restarted
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 10   # Wait before first check
+          periodSeconds: 10         # Check every 10 seconds
+        readinessProbe:         # Is the pod ready for traffic? If fails, removed from service
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5    # Faster check - we want quick traffic routing
+          periodSeconds: 5
+---
+# =============================================================================
+# ISTIO GATEWAY: Entry point for external traffic into the service mesh
+# =============================================================================
+# The Gateway configures the Istio ingress gateway (a load balancer) to accept
+# traffic on specific ports/protocols. Think of it as the "front door" to your mesh.
+#
+# Traffic flow: Internet -> Istio Ingress Gateway -> VirtualService -> Service -> Pods
+apiVersion: networking.istio.io/v1beta1
+kind: Gateway
+metadata:
+  name: ecommerce-gateway
+spec:
+  selector:
+    istio: ingressgateway      # Use Istio's built-in ingress gateway
+  servers:
+  - port:
+      number: 80               # Accept HTTP traffic on port 80
+      name: http
+      protocol: HTTP
+    hosts:
+    - "*"                      # Accept requests for any hostname
+                               # In production, use specific hostnames like "api.example.com"
+---
+# =============================================================================
+# ISTIO VIRTUALSERVICE: Routes traffic from Gateway to services
+# =============================================================================
+# VirtualService defines HOW requests are routed. It's where you configure:
+# - Path-based routing (/api/products -> products-service)
+# - Header-based routing (A/B testing)
+# - Traffic splitting (canary deployments)
+# - Retries, timeouts, fault injection
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: frontend
+spec:
+  hosts:
+  - "*"                        # Match all hostnames
+  gateways:
+  - ecommerce-gateway          # Apply to traffic coming through our gateway
+  http:
+  - match:
+    - uri:
+        prefix: /              # Match all paths
+    route:
+    - destination:
+        host: frontend-service # Route to the frontend Kubernetes service
+        port:
+          number: 8000
+    # You can add advanced routing here:
+    # retries:
+    #   attempts: 3
+    #   perTryTimeout: 2s
+    # timeout: 10s

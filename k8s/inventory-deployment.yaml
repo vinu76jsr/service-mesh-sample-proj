@@ -1,0 +1,86 @@
+# =============================================================================
+# INVENTORY SERVICE - Stock Level Management Microservice
+# =============================================================================
+# This service demonstrates:
+# - Internal service communication patterns
+# - Simulated latency (random delays in app code for testing timeouts)
+# - Good candidate for circuit breaker testing
+#
+# The inventory service has intentional random delays built into the
+# application code. This helps you test Istio features like:
+# - Request timeouts
+# - Circuit breakers (when latency is too high)
+# - Outlier detection (ejecting slow instances)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# SERVICE: Internal cluster endpoint for inventory
+# -----------------------------------------------------------------------------
+# Called by: orders-service (to check stock before placing orders)
+# URL: http://inventory-service:8002
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory-service
+  labels:
+    app: inventory
+    service: inventory
+spec:
+  ports:
+  - port: 8002
+    name: http
+  selector:
+    app: inventory
+---
+# -----------------------------------------------------------------------------
+# DEPLOYMENT: Inventory service pods
+# -----------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-v1
+  labels:
+    app: inventory
+    version: v1
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: inventory
+      version: v1
+  template:
+    metadata:
+      labels:
+        app: inventory
+        version: v1
+    spec:
+      containers:
+      - name: inventory
+        image: inventory-service:v1
+        imagePullPolicy: Never
+        ports:
+        - containerPort: 8002
+        env:
+        - name: PORT
+          value: "8002"
+        - name: SERVICE_VERSION
+          value: "v1"
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "100m"
+          limits:
+            memory: "128Mi"
+            cpu: "200m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8002
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8002
+          initialDelaySeconds: 5
+          periodSeconds: 5

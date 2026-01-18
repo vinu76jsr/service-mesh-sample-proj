@@ -1,0 +1,92 @@
+# =============================================================================
+# PRODUCTS SERVICE - Product Catalog Microservice
+# =============================================================================
+# This service demonstrates:
+# - Internal service (no Gateway needed - accessed only by other services)
+# - Version labeling for canary deployments
+# - Simulated errors for testing circuit breakers (5% error rate in app)
+#
+# The products service has intentional random failures built into the
+# application code to help you test Istio's resilience features like
+# circuit breakers, retries, and outlier detection.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# SERVICE: Internal cluster endpoint for the products service
+# -----------------------------------------------------------------------------
+# Other services call this using: http://products-service:8001
+# Istio's sidecar proxy intercepts these calls and adds:
+# - mTLS encryption
+# - Load balancing
+# - Metrics collection
+# - Retry logic (if configured)
+apiVersion: v1
+kind: Service
+metadata:
+  name: products-service
+  labels:
+    app: products
+    service: products
+spec:
+  ports:
+  - port: 8001
+    name: http            # Naming convention tells Istio this is HTTP traffic
+  selector:
+    app: products         # All pods with app=products receive traffic
+---
+# -----------------------------------------------------------------------------
+# DEPLOYMENT: Products service pods
+# -----------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: products-v1
+  labels:
+    app: products
+    version: v1           # Used for traffic splitting in VirtualService
+spec:
+  replicas: 2             # 2 replicas for load balancing and availability
+  selector:
+    matchLabels:
+      app: products
+      version: v1
+  template:
+    metadata:
+      labels:
+        app: products
+        version: v1
+        # NOTE: Istio sidecar is automatically injected because we labeled
+        # the namespace with: kubectl label namespace default istio-injection=enabled
+    spec:
+      containers:
+      - name: products
+        image: products-service:v1
+        imagePullPolicy: Never
+        ports:
+        - containerPort: 8001
+        env:
+        - name: PORT
+          value: "8001"
+        - name: SERVICE_VERSION
+          value: "v1"
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "100m"
+          limits:
+            memory: "128Mi"
+            cpu: "200m"
+        # Probes: Kubernetes checks these to know if the pod is healthy
+        # Istio uses readiness to know when to send traffic to the pod
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8001
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8001
+          initialDelaySeconds: 5
+          periodSeconds: 5
